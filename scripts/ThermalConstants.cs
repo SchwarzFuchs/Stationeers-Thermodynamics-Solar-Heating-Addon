@@ -25,7 +25,10 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             Composite,
             Insulation,
             Glass,
-            ForceField
+            ForceField,
+            // Fixed properties for structures that are NOT fully built yet — used
+            // regardless of the prefab's real material until the build completes.
+            Unfinished
         }
 
         // Material properties: (transmissivity Tm, conductivity C, absorptivity A)
@@ -39,6 +42,9 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             {Material.Insulation,  (0f,    0.05f, 0.5f)},
             {Material.Glass,       (0.85f, 0.15f, 0.05f)},
             {Material.ForceField,  (0.01f, 0.001f, 0.001f)},
+            // Not-fully-built placeholder: fixed Tm/C/A for any unfinished wall/door/window
+            // (user spec); the reversed-wall rule does not apply to it — orientation is irrelevant.
+            {Material.Unfinished,  (0.7f,  1f,    0.5f)},
         };
 
         // Prefab -> material mapping (unchanged)
@@ -156,11 +162,13 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
 
         /// <summary>
         /// Materials exempt from the reversed-wall absorptivity override:
-        /// glass (greenhouse model, Tm-driven) and force fields (sealed, near-transparent).
+        /// glass (greenhouse model, Tm-driven), force fields (sealed, near-transparent)
+        /// and unfinished structures (fixed properties — orientation is irrelevant
+        /// until the build completes).
         /// </summary>
         public static bool IsReversedAbsorptivityExempt(Material m)
         {
-            return m == Material.Glass || m == Material.ForceField;
+            return m == Material.Glass || m == Material.ForceField || m == Material.Unfinished;
         }
 
         /// <summary>

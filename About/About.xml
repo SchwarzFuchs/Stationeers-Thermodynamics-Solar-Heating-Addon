@@ -2,7 +2,7 @@
 <ModMetadata xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <Name>Thermodynamics Solar Heating Addon</Name>
   <Author>SchwarzFuchs</Author>
-  <Version>1.1</Version>
+  <Version>1.2</Version>
   <!-- Steam description using steam styling tags -->
   <Description>
 	  [h1]Thermodynamics Solar Heating Addon[/h1]
@@ -54,6 +54,11 @@ Companion addon for "Structure Thermodynamics" — together they give a realisti
 Requires BepInEx + StationeersLaunchPad.]]>
   </InGameDescription>
   <ChangeLog>
+    [h3]Version 1.2:[/h3]
+    [list]
+    [*]Unfinished structures (not at the last build stage) use fixed thermal properties Tm=0.7, C=1, A=0.5 regardless of material: a half-built wall is porous — it lets part of the sunlight through and absorbs part of it, so it can pass more energy than a completed one
+    [*]The reversed-wall rule does not apply to unfinished structures — their orientation is irrelevant until fully built (marked ~UNFIN in diagnostics)
+    [/list]
     [h3]Version 1.1:[/h3]
     [list]
     [*]Reversed-wall rule: a wall placed backwards (inner face looking outside) absorbs 85% of the incident sunlight regardless of material — except glass and force fields, which keep their normal absorptivity

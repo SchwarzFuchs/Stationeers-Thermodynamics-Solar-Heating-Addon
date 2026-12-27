@@ -321,9 +321,10 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             }
 
             t.BeginStage(StageMath);
-            // Compute material factor (with per-layer reversed-wall absorptivity overrides)
+            // Compute material factor (with per-layer reversed-wall absorptivity overrides).
+            // Unfinished structures are already folded into the stack as Material.Unfinished
+            // (fixed Tm/C/A, no REV rule) — no separate build-state scaling.
             float factor = ThermalConstants.MultiLayerFactor(stack.LayersArray, stack.AbsorptivityOverrides);
-            float buildState = GetBuildState(s);
 
             // Cosine law using precomputed sunDir and stack.RoomDir
             Vector3 outNormal = stack.RoomDir.ToVector3() * -1f;
@@ -333,7 +334,6 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
 
             double energy = (double)_irr
                 * ThermalConstants.FaceArea
-                * buildState
                 * factor
                 * _solarMult
                 * cosAngle;
@@ -406,16 +406,13 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
                 }
                 // Which cell on this side holds the room air?
                 Grid3 roomCell;
-                bool singleWall;
                 if (IsRoomCell(pos + d))
                 {
                     roomCell = pos + d;            // single wall / inRoom
-                    singleWall = true;
                 }
                 else if (IsRoomCell(pos + d + d))
                 {
                     roomCell = pos + d + d;        // classic double wall
-                    singleWall = false;
                 }
                 else
                 {
@@ -427,17 +424,25 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
                 var layersList = new List<ThermalConstants.Material>(4); // small capacity, typical 1-3 layers
                 var overridesList = new List<float>(4);
                 var prefabList = new List<string>(4); // DIAG: identify each layer's actual structure
-                ThermalConstants.Material panelMaterial = ThermalConstants.GetMaterial(panel.PrefabName);
-                bool panelRev = IsPlacedBackwards(panel, d);
+                // Unfinished structures get fixed properties (Tm 0.7 / C 1 / A 0.5) regardless
+                // of their real material, and the reversed-wall rule does not apply to them
+                // (orientation is irrelevant until fully built).
+                bool panelUnfinished = !IsFullyBuilt(panel);
+                ThermalConstants.Material panelMaterial = panelUnfinished
+                    ? ThermalConstants.Material.Unfinished
+                    : ThermalConstants.GetMaterial(panel.PrefabName);
+                bool panelRev = !panelUnfinished && IsPlacedBackwards(panel, d);
                 layersList.Add(panelMaterial);
                 overridesList.Add(ReversedAbsorptivityOverride(panelMaterial, panelRev));
-                prefabList.Add(panel.PrefabName + (panelRev ? "~REV" : ""));
+                prefabList.Add(panel.PrefabName + (panelRev ? "~REV" : (panelUnfinished ? "~UNFIN" : "")));
 
-                // Check cell at pos+d for inner layer(s) — ONLY in the double-wall case.
-                // In the single-wall case pos+d IS the room-air cell itself; scanning it would
-                // pick up any structure sitting in the room volume as a phantom extra layer.
-                // Inner layers exist only in the gap between panel and room air (roomCell=pos+2d).
-                if (!singleWall)
+                // Check cell at pos+d for inner layer(s):
+                // - double wall (roomCell = pos+2d): pos+d is the gap cell between panel and air.
+                // - single wall (roomCell = pos+d): pos+d IS the room-air cell; a structure there
+                //   counts as an inner layer ONLY if it physically touches the panel (flush gate) —
+                //   e.g. insulation padding mounted against this wall's inner face while sharing
+                //   the air cell with room air. Anything else in the room volume fails the flush
+                //   or collinearity gates and is skipped (phantom-layer protection).
                 {
                     Grid3 innerCell = pos + d;
                     Cell c = GridController.World.GetCell(innerCell);
@@ -475,11 +480,15 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
                                 ConfigManager.Log.LogInfo("[TSHA] DBG: (" + pos.x + "," + pos.y + "," + pos.z
                                     + ") " + panel.PrefabName + " inner candidate flush: "
                                     + cand.PrefabName + " | " + flushDetail);
-                            ThermalConstants.Material candMaterial = ThermalConstants.GetMaterial(cand.PrefabName);
-                            bool candRev = IsPlacedBackwards(cand, d);
+                            // Same unfinished rule for inner layers: fixed properties, no REV.
+                            bool candUnfinished = !IsFullyBuilt(cand);
+                            ThermalConstants.Material candMaterial = candUnfinished
+                                ? ThermalConstants.Material.Unfinished
+                                : ThermalConstants.GetMaterial(cand.PrefabName);
+                            bool candRev = !candUnfinished && IsPlacedBackwards(cand, d);
                             layersList.Add(candMaterial);
                             overridesList.Add(ReversedAbsorptivityOverride(candMaterial, candRev));
-                            prefabList.Add(cand.PrefabName + (candRev ? "~REV" : ""));
+                            prefabList.Add(cand.PrefabName + (candRev ? "~REV" : (candUnfinished ? "~UNFIN" : "")));
                         }
                     }
                 }
@@ -855,6 +864,18 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             return s != null
                 && s.PrefabName != null
                 && ThermalConstants.IsSolarPanel(s.PrefabName);
+        }
+
+        /// <summary>
+        /// Fully built == the last build stage is reached (same check as the thermodynamics
+        /// overhaul mod: CurrentBuildStateIndex + 1 == BuildStates.Count). Structures without
+        /// build stages are treated as fully built (fail-open, matches GetBuildState).
+        /// </summary>
+        private static bool IsFullyBuilt(Structure s)
+        {
+            int total = s.BuildStates != null ? s.BuildStates.Count : 0;
+            if (total <= 0) return true;
+            return s.CurrentBuildStateIndex + 1 >= total;
         }
 
         private static float GetBuildState(Structure s)
@@ -1240,8 +1261,8 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
                 }
 
                 perfT.BeginStage(StageMath);
+                // Unfinished structures are folded into the stack as Material.Unfinished — no separate scaling.
                 float factor = ThermalConstants.MultiLayerFactor(stack.LayersArray, stack.AbsorptivityOverrides);
-                float buildState = GetBuildState(s);
 
                 Vector3 outNormal = stack.RoomDir.ToVector3() * -1f;
                 if (outNormal.sqrMagnitude < 1e-6f)
@@ -1251,7 +1272,6 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
 
                 double energy = (double)irr
                     * ThermalConstants.FaceArea
-                    * buildState
                     * factor
                     * solarMult
                     * cosAngle;
