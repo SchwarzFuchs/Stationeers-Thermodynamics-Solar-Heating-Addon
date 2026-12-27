@@ -25,11 +25,11 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
     ///   a = sun angle (radians), cos(a) = dot(outwardNormal, sunDir)
     ///   f = OrbitalSimulation.SolarIrradiance (W/m², time-varying)
     ///   factor = material factor from ThermalConstants:
-    ///     - Single wall:  R + C * A
-    ///     - Double wall:  R_in * (R_out + A_out) + A_in * Min(C_in, C_out / k)
+    ///     - Single wall:  Tm + C * A
+    ///     - Double wall:  Tm_in * (Tm_out + A_out) + A_in * Min(C_in, C_out / k)
     ///     - Triple+:      recursive fold
     ///
-    /// Where R=transmissivity, C=conductivity, A=absorptivity, k=1.2 (conductor length penalty).
+    /// Where Tm=transmissivity, C=conductivity, A=absorptivity, k=1.2 (conductor length penalty).
     /// All layers (including insulation) participate — no special cases.
     ///
     /// Optimisations (per-tick caches):
@@ -321,8 +321,8 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             }
 
             t.BeginStage(StageMath);
-            // Compute material factor
-            float factor = ThermalConstants.MultiLayerFactor(stack.LayersArray);
+            // Compute material factor (with per-layer reversed-wall absorptivity overrides)
+            float factor = ThermalConstants.MultiLayerFactor(stack.LayersArray, stack.AbsorptivityOverrides);
             float buildState = GetBuildState(s);
 
             // Cosine law using precomputed sunDir and stack.RoomDir
@@ -357,8 +357,10 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
                     "[TSHA] PANEL: (" + g.x + "," + g.y + "," + g.z + ") "
                     + s.PrefabName + " stack=" + stack.LayersDesc + " cos=" + cosAngle.ToString("F3")
                     + " factor=" + factor.ToString("F4")
+                    + (stack.PanelReversed ? " REV" : "")
                     + " atmoID=" + AtmoId(atmo)
-                    + " E=" + energy.ToString("F0") + "J");
+                    + " E=" + energy.ToString("F0") + "J"
+                    + " | " + stack.BindWhy);
             }
         }
 
@@ -370,7 +372,11 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             public Grid3 RoomAirCell;
             public Grid3 RoomDir;              // direction from panel to room (inward normal)
             public ThermalConstants.Material[] LayersArray; // [outer, inner1, inner2...] pre-allocated array
+            public float[] AbsorptivityOverrides; // parallel to LayersArray; -1 = material default, 0.85 = reversed wall
+            public bool PanelReversed;         // panel's own face normal points away from the room
             public string LayersDesc;          // cached description for logging
+            public string LayersPrefabDesc;    // DIAG: per-layer "PrefabName(~REV)" list, parallel to LayersArray
+            public string BindWhy;             // DIAG: resolved side/room/sides/layers detail (set once on resolve)
         }
 
         private LayerStack ResolveLayerStack(Structure panel, Vector3 sunDir, out string why)
@@ -381,15 +387,35 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             LayerStack best = null;
             foreach (Grid3 d in Axes)
             {
+                // Orientation gate: a panel can only face a room along its own axis.
+                // If Forward is (nearly) perpendicular to d, IsPlacedBackwards' dot product
+                // is ~0 and its sign flips with float noise between ticks, making the REV
+                // flag and the absorptivity factor oscillate (observed on a wall standing
+                // at the junction of two rooms). Same 0.9 threshold as the inner-layer
+                // collinearity check below. Zero/invalid Forward fails open (legacy behavior).
+                {
+                    Vector3 pn = panel.Forward;
+                    if (pn.sqrMagnitude >= 1e-6f)
+                    {
+                        pn.Normalize();
+                        Vector3 dn = d.ToVector3();
+                        dn.Normalize();
+                        if (Mathf.Abs(Vector3.Dot(pn, dn)) < 0.9f)
+                            continue; // perpendicular to this side -> not this panel's room direction
+                    }
+                }
                 // Which cell on this side holds the room air?
                 Grid3 roomCell;
+                bool singleWall;
                 if (IsRoomCell(pos + d))
                 {
                     roomCell = pos + d;            // single wall / inRoom
+                    singleWall = true;
                 }
                 else if (IsRoomCell(pos + d + d))
                 {
                     roomCell = pos + d + d;        // classic double wall
+                    singleWall = false;
                 }
                 else
                 {
@@ -399,35 +425,73 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
 
                 // Collect all structural layers between panel and room air (inclusive of panel)
                 var layersList = new List<ThermalConstants.Material>(4); // small capacity, typical 1-3 layers
-                layersList.Add(ThermalConstants.GetMaterial(panel.PrefabName));
+                var overridesList = new List<float>(4);
+                var prefabList = new List<string>(4); // DIAG: identify each layer's actual structure
+                ThermalConstants.Material panelMaterial = ThermalConstants.GetMaterial(panel.PrefabName);
+                bool panelRev = IsPlacedBackwards(panel, d);
+                layersList.Add(panelMaterial);
+                overridesList.Add(ReversedAbsorptivityOverride(panelMaterial, panelRev));
+                prefabList.Add(panel.PrefabName + (panelRev ? "~REV" : ""));
 
-                // Check cell at pos+d for inner layer(s)
-                Grid3 innerCell = pos + d;
-                Cell c = GridController.World.GetCell(innerCell);
-                if (c != null && c.AllStructures.Count > 0)
+                // Check cell at pos+d for inner layer(s) — ONLY in the double-wall case.
+                // In the single-wall case pos+d IS the room-air cell itself; scanning it would
+                // pick up any structure sitting in the room volume as a phantom extra layer.
+                // Inner layers exist only in the gap between panel and room air (roomCell=pos+2d).
+                if (!singleWall)
                 {
-                    Vector3 dNorm = d.ToVector3();
-                    dNorm.Normalize();
-                    foreach (Structure cand in c.AllStructures)
+                    Grid3 innerCell = pos + d;
+                    Cell c = GridController.World.GetCell(innerCell);
+                    if (c != null && c.AllStructures.Count > 0)
                     {
-                        if (cand == null || !IsSolarPanel(cand))
-                            continue;
-                        Vector3 n = cand.Forward;
-                        if (n.sqrMagnitude < 1e-6f)
-                            continue;
-                        n.Normalize();
-                        if (Mathf.Abs(Vector3.Dot(n, dNorm)) < 0.9f)
-                            continue; // attached to a different wall -> not counted here
-                        layersList.Add(ThermalConstants.GetMaterial(cand.PrefabName));
+                        Vector3 dNorm = d.ToVector3();
+                        dNorm.Normalize();
+                        foreach (Structure cand in c.AllStructures)
+                        {
+                            if (cand == null || !IsSolarPanel(cand))
+                                continue;
+                            Vector3 n = cand.Forward;
+                            if (n.sqrMagnitude < 1e-6f)
+                                continue;
+                            n.Normalize();
+                            if (Mathf.Abs(Vector3.Dot(n, dNorm)) < 0.9f)
+                                continue; // attached to a different wall -> not counted here
+                            // Flush check (world coordinates + placement inside the cell):
+                            // the candidate only counts as an inner layer if it physically
+                            // touches the panel. Two walls in neighbouring cells that are NOT
+                            // in contact (a gap / empty cell between them) are a separate wall
+                            // and must not be glued as a layer. This is what made a lone Iron
+                            // wall glue to a distant Steel wall in another building.
+                            float gap;
+                            string flushDetail;
+                            if (!IsFlushWithPanel(panel, cand, dNorm, out gap, out flushDetail))
+                            {
+                                if (_logNow)
+                                    ConfigManager.Log.LogInfo("[TSHA] DBG: (" + pos.x + "," + pos.y + "," + pos.z
+                                        + ") " + panel.PrefabName + " inner candidate NOT flush -> skipped: "
+                                        + cand.PrefabName + " | " + flushDetail);
+                                continue;
+                            }
+                            if (_logNow)
+                                ConfigManager.Log.LogInfo("[TSHA] DBG: (" + pos.x + "," + pos.y + "," + pos.z
+                                    + ") " + panel.PrefabName + " inner candidate flush: "
+                                    + cand.PrefabName + " | " + flushDetail);
+                            ThermalConstants.Material candMaterial = ThermalConstants.GetMaterial(cand.PrefabName);
+                            bool candRev = IsPlacedBackwards(cand, d);
+                            layersList.Add(candMaterial);
+                            overridesList.Add(ReversedAbsorptivityOverride(candMaterial, candRev));
+                            prefabList.Add(cand.PrefabName + (candRev ? "~REV" : ""));
+                        }
                     }
                 }
 
                 // Convert to array once, cache description
                 var layersArray = layersList.ToArray();
+                var overridesArray = overridesList.ToArray();
                 string desc = "[" + string.Join("|", Array.ConvertAll(layersArray, m => m.ToString())) + "]";
+                string prefabDesc = "[" + string.Join("|", prefabList.ToArray()) + "]";
 
                 bool awayFromSun = Vector3.Dot(d.ToVector3(), sunDir) < 0f;
-                var stack = new LayerStack { RoomAirCell = roomCell, RoomDir = d, LayersArray = layersArray, LayersDesc = desc };
+                var stack = new LayerStack { RoomAirCell = roomCell, RoomDir = d, LayersArray = layersArray, AbsorptivityOverrides = overridesArray, LayersDesc = desc, LayersPrefabDesc = prefabDesc, PanelReversed = panelRev };
 
                 if (best == null) { best = stack; continue; }
                 bool bestAway = Vector3.Dot((best.RoomAirCell - pos).ToVector3(), sunDir) < 0f;
@@ -448,9 +512,85 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
                 return null;
             }
             why = "room=(" + best.RoomAirCell.x + "," + best.RoomAirCell.y + "," + best.RoomAirCell.z
-                + ") side=(" + best.RoomDir.x + "," + best.RoomDir.y + "," + best.RoomDir.z + ")"
-                + (sides.Length > 1 ? " sides=" + sides : "");
+                + ") side=(" + best.RoomDir.x + "," + best.RoomDir.y + "," + best.RoomDir.z
+                + ")" + (sides.Length > 1 ? " sides=" + sides : "")
+                + " layers=" + best.LayersPrefabDesc;
+            best.BindWhy = why;
             return best;
+        }
+
+        // ----------------------------------------------------------------
+        // Reversed-wall rule: a wall whose face normal (Structure.Forward)
+        // points AWAY from the room side is "placed backwards" (its inner
+        // face looks outside). Such walls absorb ReversedWallAbsorptivity
+        // (0.85) of the incident sunlight instead of their material's A —
+        // except glass and force fields, which keep their material A.
+        // ----------------------------------------------------------------
+        private static bool IsPlacedBackwards(Structure s, Grid3 roomDir)
+        {
+            Vector3 n = s.Forward;
+            if (n.sqrMagnitude < 1e-6f) return false;
+            n.Normalize();
+            Vector3 rd = roomDir.ToVector3();
+            if (rd.sqrMagnitude < 1e-6f) return false;
+            rd.Normalize();
+            return Vector3.Dot(n, rd) < 0f;
+        }
+
+        private static float ReversedAbsorptivityOverride(ThermalConstants.Material m, bool reversed)
+        {
+            if (!reversed || ThermalConstants.IsReversedAbsorptivityExempt(m))
+                return -1f;
+            return ThermalConstants.ReversedWallAbsorptivity;
+        }
+
+        // ----------------------------------------------------------------
+        // Flush ("вплотную") check — criterion: world coordinates + placement
+        // inside the cell (user directive).
+        //
+        // The game stores no "wall touches neighbour" flag (Structure.NeighborStructures
+        // is just cell adjacency), so contact is computed from real geometry:
+        //   - Thing.Bounds      = local mesh bounds (prefab space)
+        //   - CenterPosition    = Position + Rotation * Bounds.center  (world centre)
+        //   - GridPosition      = CenterPosition.ToGrid()              (the cell)
+        // We project both walls' world-space extents onto the wall axis d and
+        // require the facing surfaces to meet. The candidate lives in the +d cell,
+        // so its panel-facing surface is (cd - hc) and the panel's room-facing
+        // surface is (pd + hp); gap = (cd - hc) - (pd + hp). Flush iff gap <= tol.
+        //   - touching double wall (gap ~ 0)      -> glue as a layer
+        //   - gap / empty cell between them       -> separate wall, skip
+        // ----------------------------------------------------------------
+        private const float FlushGapTolerance = 0.05f; // world units (~5 cm)
+
+        /// <summary>World-space centre and half-extent of a structure projected onto wd (unit vector).</summary>
+        private static void WorldExtent(Structure s, Vector3 wd, out Vector3 centerW, out float halfExtent)
+        {
+            Bounds b = s.Bounds;                       // local mesh bounds
+            Transform tr = s.ThingTransform;
+            Quaternion r = tr.rotation;
+            centerW = tr.position + r * b.center;      // == CenterPosition
+            Vector3 size = b.size;
+            halfExtent = 0.5f * (
+                Mathf.Abs(Vector3.Dot(r * Vector3.right, wd)) * size.x +
+                Mathf.Abs(Vector3.Dot(r * Vector3.up, wd)) * size.y +
+                Mathf.Abs(Vector3.Dot(r * Vector3.forward, wd)) * size.z);
+        }
+
+        private static bool IsFlushWithPanel(Structure panel, Structure cand, Vector3 dNorm, out float gap, out string detail)
+        {
+            Vector3 pc, cc;
+            float hp, hc;
+            WorldExtent(panel, dNorm, out pc, out hp);
+            WorldExtent(cand, dNorm, out cc, out hc);
+            float pd = Vector3.Dot(pc, dNorm);
+            float cd = Vector3.Dot(cc, dNorm);
+            // Candidate is in the +d cell: panel-facing surface cd-hc vs panel's room-facing pd+hp.
+            gap = (cd - hc) - (pd + hp);
+            detail = "gap=" + gap.ToString("F3")
+                + " pd=" + pd.ToString("F2") + " cd=" + cd.ToString("F2")
+                + " hp=" + hp.ToString("F2") + " hc=" + hc.ToString("F2")
+                + " pcW=" + pc.ToString("F2") + " ccW=" + cc.ToString("F2");
+            return gap <= FlushGapTolerance;
         }
 
         // ----------------------------------------------------------------
@@ -1100,7 +1240,7 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
                 }
 
                 perfT.BeginStage(StageMath);
-                float factor = ThermalConstants.MultiLayerFactor(stack.LayersArray);
+                float factor = ThermalConstants.MultiLayerFactor(stack.LayersArray, stack.AbsorptivityOverrides);
                 float buildState = GetBuildState(s);
 
                 Vector3 outNormal = stack.RoomDir.ToVector3() * -1f;

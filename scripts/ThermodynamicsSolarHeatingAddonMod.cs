@@ -17,7 +17,7 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
     /// StationeersLaunchPad reads exactly that ConfigFile and renders it in the
     /// in-game settings panel — so all settings are adjustable from the game menu.
     /// </summary>
-    [StationeersMod("ThermodynamicsSolarHeatingAddon", "Thermodynamics Solar Heating Addon", "1.0")]
+    [StationeersMod("ThermodynamicsSolarHeatingAddon", "Thermodynamics Solar Heating Addon", "1.1")]
     class ThermodynamicsSolarHeatingAddonMod : ModBehaviour
     {
         public override void OnLoaded(ContentHandler contentHandler)

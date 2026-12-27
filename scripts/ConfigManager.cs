@@ -36,8 +36,8 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
 
                         Entry_GlassTransmissionMultiplier = config.Bind(
                             "General", "glassTransmissionMultiplier", 1.0f,
-                            "Multiplier for glass transmissivity (R). "
-                            + "1 = vanilla glass R=0.85 (realistic); "
+                            "Multiplier for glass transmissivity (Tm). "
+                            + "1 = vanilla glass Tm=0.85 (realistic); "
                             + "0.5 = half transmissivity; 2 = double. "
                             + "Affects greenhouse effect: higher = more solar energy passes through glass.");
 

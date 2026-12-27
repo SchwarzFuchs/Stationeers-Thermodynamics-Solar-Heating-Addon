@@ -6,12 +6,12 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
     /// <summary>
     /// Material properties for the new universal solar-heating formula.
     /// 
-    /// Single wall:  E = s * cos(a) * f * (R + C * A)
-    /// Double wall:  E = s * cos(a) * f * (R_out * (R_in + A_in * C_in) + A_out * Min(C_out, C_in / k))
+    /// Single wall:  E = s * cos(a) * f * (Tm + C * A)
+    /// Double wall:  E = s * cos(a) * f * (Tm_out * (Tm_in + A_in * C_in) + A_out * Min(C_out, C_in / k))
     /// 
     /// Where:
     ///   s = face area (4 m²), a = sun angle (radians), f = solar flux (W/m²)
-    ///   R = transmissivity (τ), C = conductivity (λ), A = absorptivity (α)
+    ///   Tm = transmissivity (τ), C = conductivity (λ), A = absorptivity (α)
     ///   k = conductor length penalty = 1.2
     ///   _out = outer layer (sun side), _in = inner layer (room side)
     /// </summary>
@@ -28,8 +28,8 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             ForceField
         }
 
-        // Material properties: (transmissivity R, conductivity C, absorptivity A)
-        private static readonly Dictionary<Material, (float R, float C, float A)> materialProps =
+        // Material properties: (transmissivity Tm, conductivity C, absorptivity A)
+        private static readonly Dictionary<Material, (float Tm, float C, float A)> materialProps =
             new Dictionary<Material, (float, float, float)>
         {
             {Material.Default,     (0f,    1f,    0.3f)},
@@ -131,6 +131,12 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
         // Conductor length penalty for double walls
         public const float ConductorLengthPenalty = 1.2f;
 
+        // Walls placed "backwards" (inner face pointing away from the room, i.e. the
+        // panel's face normal Structure.Forward points away from the room side) absorb
+        // this fraction of the incident sunlight regardless of material — except glass
+        // and force fields, which keep their normal absorptivity.
+        public const float ReversedWallAbsorptivity = 0.85f;
+
         // Sun-facing face area of one wall panel, in m².
         // A grid cell is 2x2 (world units == meters), so ONE exposed face is
         // 2 m * 2 m = 4 m².
@@ -149,42 +155,62 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
         }
 
         /// <summary>
-                        /// Get material properties: (transmissivity R, conductivity C, absorptivity A)
+        /// Materials exempt from the reversed-wall absorptivity override:
+        /// glass (greenhouse model, Tm-driven) and force fields (sealed, near-transparent).
+        /// </summary>
+        public static bool IsReversedAbsorptivityExempt(Material m)
+        {
+            return m == Material.Glass || m == Material.ForceField;
+        }
+
+        /// <summary>
+                        /// Get material properties: (transmissivity Tm, conductivity C, absorptivity A)
                         /// </summary>
-                        public static (float R, float C, float A) GetProps(Material m)
+                        public static (float Tm, float C, float A) GetProps(Material m)
                         {
-                            var (R, C, A) = materialProps.TryGetValue(m, out var v) ? v : (0f, 1f, 0f);
+                            var (Tm, C, A) = materialProps.TryGetValue(m, out var v) ? v : (0f, 1f, 0f);
                             if (m == Material.Glass)
                             {
-                                // Apply glass transmissivity multiplier from config (default 1.0 = vanilla R=0.85)
+                                // Apply glass transmissivity multiplier from config (default 1.0 = vanilla Tm=0.85)
                                 float glassMult = ConfigManager.Entry_GlassTransmissionMultiplier != null 
                                     ? ConfigManager.Entry_GlassTransmissionMultiplier.Value 
                                     : 1.0f;
-                                R = 0.85f * glassMult;
+                                Tm = 0.85f * glassMult;
                             }
-                            return (R, C, A);
+                            return (Tm, C, A);
                         }
 
         /// <summary>
+        /// Get material properties with an absorptivity override.
+        /// aOverride >= 0 replaces the material's A (reversed-wall rule); negative = default A.
+        /// </summary>
+        public static (float Tm, float C, float A) GetProps(Material m, float aOverride)
+        {
+            var (Tm, C, A) = GetProps(m);
+            if (aOverride >= 0f) A = aOverride;
+            return (Tm, C, A);
+        }
+
+        /// <summary>
         /// Compute solar heating factor for a single layer.
-        /// Formula: R + C * A
+        /// Formula: Tm + C * A
         /// </summary>
         public static float SingleWallFactor(Material m)
         {
-            var (R, C, A) = GetProps(m);
-            return R + C * A;
+            var (Tm, C, A) = GetProps(m);
+            return Tm + C * A;
         }
 
         /// <summary>
         /// Compute solar heating factor for a double wall (outer + inner).
-        /// Formula: R_out * (R_in + A_in * C_in) + A_out * Min(C_out, C_in / k)
+        /// Formula: Tm_out * (Tm_in + A_in * C_in) + A_out * Min(C_out, C_in / k)
         /// </summary>
         public static float DoubleWallFactor(Material outer, Material inner)
         {
-            var (R_out, C_out, A_out) = GetProps(outer);
-            var (R_in,  C_in,  A_in)  = GetProps(inner);
+            var (Tm_out, C_out, A_out) = GetProps(outer);
+            var (Tm_in,  C_in,  A_in)  = GetProps(inner);
             float k = ConductorLengthPenalty;
-            return R_out * (R_in + A_in * C_in) + A_out * Math.Min(C_out, C_in / k);
+            return Tm_out * (Tm_in + A_in * C_in) + A_out * Math.Min(C_out, C_in / k);
         }
 
         /// <summary>
@@ -194,26 +220,26 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
         public static float TripleWallFactor(Material outer, Material mid, Material inner)
         {
             // Treat (outer+mid) as combined outer for inner layer
-            var (R_om, C_om, A_om) = CombineTwoLayers(outer, mid);
-            var (R_in, C_in, A_in) = GetProps(inner);
+            var (Tm_om, C_om, A_om) = CombineTwoLayers(outer, mid);
+            var (Tm_in, C_in, A_in) = GetProps(inner);
             float k = ConductorLengthPenalty;
-            return R_om * (R_in + A_in * C_in) + A_om * Math.Min(C_om, C_in / k);
+            return Tm_om * (Tm_in + A_in * C_in) + A_om * Math.Min(C_om, C_in / k);
         }
 
         /// <summary>
         /// Combine two layers into equivalent single layer for recursive formula.
         /// </summary>
-        private static (float R, float C, float A) CombineTwoLayers(Material outer, Material inner)
+        private static (float Tm, float C, float A) CombineTwoLayers(Material outer, Material inner)
         {
-            var (R_out, C_out, A_out) = GetProps(outer);
-            var (R_in,  C_in,  A_in)  = GetProps(inner);
+            var (Tm_out, C_out, A_out) = GetProps(outer);
+            var (Tm_in,  C_in,  A_in)  = GetProps(inner);
             float k = ConductorLengthPenalty;
             
             // Equivalent properties of the combined layer (using the new formula)
-            float R_comb = R_out * (R_in + A_in * C_in) + A_out * Math.Min(C_out, C_in / k);
+            float Tm_comb = Tm_out * (Tm_in + A_in * C_in) + A_out * Math.Min(C_out, C_in / k);
             float C_comb = Math.Min(C_out, C_in); // bottleneck conductivity
-            float A_comb = A_out + R_out * A_in;  // absorptivity cascades through transmissivity
-            return (R_comb, C_comb, A_comb);
+            float A_comb = A_out + Tm_out * A_in;  // absorptivity cascades through transmissivity
+            return (Tm_comb, C_comb, A_comb);
         }
 
         /// <summary>
@@ -227,18 +253,48 @@ namespace ThermodynamicsSolarHeatingAddon.scripts
             if (layers.Length == 3) return TripleWallFactor(layers[0], layers[1], layers[2]);
             
             // For 4+ layers, fold from outside in
-            var (R_acc, C_acc, A_acc) = GetProps(layers[0]);
+            var (Tm_acc, C_acc, A_acc) = GetProps(layers[0]);
             for (int i = 1; i < layers.Length; i++)
             {
-                var (R_in, C_in, A_in) = GetProps(layers[i]);
+                var (Tm_in, C_in, A_in) = GetProps(layers[i]);
                 float k = ConductorLengthPenalty;
-                // New formula: R_out * (R_in + A_in * C_in) + A_out * Min(C_out, C_in / k)
-                float R_new = R_acc * (R_in + A_in * C_in) + A_acc * Math.Min(C_acc, C_in / k);
+                // New formula: Tm_out * (Tm_in + A_in * C_in) + A_out * Min(C_out, C_in / k)
+                float Tm_new = Tm_acc * (Tm_in + A_in * C_in) + A_acc * Math.Min(C_acc, C_in / k);
                 float C_new = Math.Min(C_acc, C_in);
-                float A_new = A_acc + R_acc * A_in;
-                (R_acc, C_acc, A_acc) = (R_new, C_new, A_new);
+                float A_new = A_acc + Tm_acc * A_in;
+                (Tm_acc, C_acc, A_acc) = (Tm_new, C_new, A_new);
             }
-            return R_acc; // Final equivalent factor
+            return Tm_acc; // Final equivalent factor
+        }
+
+        /// <summary>
+        /// Generic N-layer factor computation with per-layer absorptivity overrides.
+        /// aOverrides[i] >= 0 replaces layer i's absorptivity (reversed-wall rule:
+        /// 0.85 for backwards-placed walls); a null array or negative entries keep the
+        /// material default. Algebraically identical to MultiLayerFactor(layers) when
+        /// no overrides are present (same fold as the 1/2/3/N-layer cases above).
+        /// </summary>
+        public static float MultiLayerFactor(Material[] layers, float[] aOverrides)
+        {
+            if (layers == null || layers.Length == 0) return 0f;
+            if (layers.Length == 1)
+            {
+                var (Tm1, C1, A1) = GetProps(layers[0], aOverrides != null ? aOverrides[0] : -1f);
+                return Tm1 + C1 * A1;
+            }
+
+            float k = ConductorLengthPenalty;
+            var (Tm_acc, C_acc, A_acc) = GetProps(layers[0], aOverrides != null ? aOverrides[0] : -1f);
+            for (int i = 1; i < layers.Length; i++)
+            {
+                var (Tm_in, C_in, A_in) = GetProps(layers[i], aOverrides != null ? aOverrides[i] : -1f);
+                // New formula: Tm_out * (Tm_in + A_in * C_in) + A_out * Min(C_out, C_in / k)
+                float Tm_new = Tm_acc * (Tm_in + A_in * C_in) + A_acc * Math.Min(C_acc, C_in / k);
+                float C_new = Math.Min(C_acc, C_in);
+                float A_new = A_acc + Tm_acc * A_in;
+                (Tm_acc, C_acc, A_acc) = (Tm_new, C_new, A_new);
+            }
+            return Tm_acc; // Final equivalent factor
         }
     }
 }

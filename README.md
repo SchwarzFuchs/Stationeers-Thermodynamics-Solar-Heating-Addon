@@ -28,14 +28,14 @@ Used together they form a realistic thermal balance — a room settles at an equ
 
 ## Material thermal properties
 
-Transmissivity **R** / conductivity **C** / absorptivity **A**:
+Transmissivity **Tm** / conductivity **C** / absorptivity **A**:
 
-| Material | R (transmissivity) | C (conductivity) | A (absorptivity) | Notes |
+| Material | Tm (transmissivity) | C (conductivity) | A (absorptivity) | Notes |
 |---|---|---|---|---|
 | Iron | 0 | 1.0 | 0.30 | high conductivity, poor insulation |
 | Steel | 0 | 0.8 | 0.15 | reflective |
 | Composite | 0 | 0.4 | 0.25 | moderate |
-| **Glass** | **0.85** | **0.15** | **0.05** | transmissive (greenhouse); R scaled by `glassTransmissionMultiplier` (default 1.0) |
+| **Glass** | **0.85** | **0.15** | **0.05** | transmissive (greenhouse); Tm scaled by `glassTransmissionMultiplier` (default 1.0) |
 | Insulation | 0 | 0.05 | 0.50 | excellent insulation (low C) |
 | ForceField | 0.01 | 0.001 | 0.001 | nearly sealed |
 | Default | 0 | 1.0 | 0.30 | fallback (same as Iron) |
@@ -57,7 +57,7 @@ All settings are exposed in the StationeersLaunchPad in-game menu and adjustable
 | Section | Key | Default | Description |
 |---|---|---|---|
 | General | `solarHeatingMultiplier` | `0.25` | Global scale on the heating energy. `1` = realistic (pure-physics) level |
-| General | `glassTransmissionMultiplier` | `1.0` | Multiplier for glass transmissivity (R). `1` = vanilla glass (R=0.85); 0.5 = half, 2 = double |
+| General | `glassTransmissionMultiplier` | `1.0` | Multiplier for glass transmissivity (Tm). `1` = vanilla glass (Tm=0.85); 0.5 = half, 2 = double |
 | Performance | `threadedInterpolation` | `off` | Experimental function. Heavy compute every 10 ticks on a background thread + interpolation; lowers main-thread load |
 | Debug | `debugLog` | `off` | Verbose per-tick `[TSHA]` diagnostics in the BepInEx log |
 | Debug | `debugLogInChat` | `off` | Mirror `[TSHA]` diagnostics into the in-game console |
